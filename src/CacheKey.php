@@ -54,7 +54,6 @@ class CacheKey
     ];
 
     protected string $afterQueryProperty = "\0*\0afterQueryCallbacks";
-
     protected array $unkeyedEagerState = [
         "\0*\0joinedSubqueryTables",
         "\0*\0model",
@@ -97,7 +96,7 @@ class CacheKey
         $query,
         $macroKey,
         array $withoutGlobalScopes,
-        $withoutAllGlobalScopes
+        $withoutAllGlobalScopes,
     ) {
         $this->eagerLoad = $eagerLoad;
         $this->macroKey = $macroKey;
@@ -117,8 +116,8 @@ class CacheKey
     public function make(
         array $columns = ["*"],
         $idColumn = null,
-        string $keyDifferentiator = ""
-    ) : string {
+        string $keyDifferentiator = "",
+    ): string {
         $key = $this->getCachePrefix();
         $key .= $this->getTableSlug();
         $key .= $this->getModelSlug();
@@ -145,7 +144,7 @@ class CacheKey
         return $key;
     }
 
-    protected function getDeferredCallbacksSlug() : string
+    protected function getDeferredCallbacksSlug(): string
     {
         if (! property_exists($this->query, "beforeQueryCallbacks")
             || ! $this->query->beforeQueryCallbacks
@@ -164,21 +163,21 @@ class CacheKey
         }
     }
 
-    protected function encodeForKeyHash($value) : string
+    protected function encodeForKeyHash($value): string
     {
         $encoded = json_encode($value);
 
         return $encoded === false ? serialize($value) : $encoded;
     }
 
-    protected function encodeBindingsForKeyHash(array $bindings) : string
+    protected function encodeBindingsForKeyHash(array $bindings): string
     {
         return $this->encodeForKeyHash(collect($bindings)
             ->map($this->keyableBinding(...))
             ->all());
     }
 
-    protected function keyableBinding(mixed $binding) : mixed
+    protected function keyableBinding(mixed $binding): mixed
     {
         return match (true) {
             $this->isResource($binding) => $this->unkeyableBinding(),
@@ -188,14 +187,14 @@ class CacheKey
         };
     }
 
-    protected function unkeyableBinding() : null
+    protected function unkeyableBinding(): null
     {
         $this->hasUnkeyableBinding = true;
 
         return null;
     }
 
-    public static function hidesStateFromJson(mixed $value) : bool
+    public static function hidesStateFromJson(mixed $value): bool
     {
         if (
             ! is_object($value)
@@ -211,19 +210,19 @@ class CacheKey
             || $names->contains(fn (int|string $name) => str_starts_with((string) $name, "\0"));
     }
 
-    protected function isResource(mixed $value) : bool
+    protected function isResource(mixed $value): bool
     {
         return str_starts_with(gettype($value), "resource");
     }
 
-    protected function getBindingsSlug() : string
+    protected function getBindingsSlug(): string
     {
-        if (! method_exists($this->model, 'query')) {
+        if (
+            $this->withoutAllGlobalScopes
+            || ! method_exists($this->model, 'query')
+            || (method_exists($this->model, 'getGlobalScopes') && $this->model->getGlobalScopes() === [])
+        ) {
             return '';
-        }
-
-        if ($this->withoutAllGlobalScopes) {
-            return Arr::query($this->model->query()->withoutGlobalScopes()->getBindings());
         }
 
         if (count($this->withoutGlobalScopes) > 0) {
@@ -233,7 +232,7 @@ class CacheKey
         return Arr::query($this->model->query()->getBindings());
     }
 
-    protected function getColumnClauses(array $where) : string
+    protected function getColumnClauses(array $where): string
     {
         if ($where["type"] !== "Column") {
             return "";
@@ -251,7 +250,7 @@ class CacheKey
             . "-{$where["first"]}_{$where["operator"]}_{$where["second"]}";
     }
 
-    protected function getBooleanSlug(array $where) : string
+    protected function getBooleanSlug(array $where): string
     {
         $boolean = data_get($where, "boolean", "and");
 
@@ -260,12 +259,12 @@ class CacheKey
             : "-" . str_replace(" ", "_", $boolean);
     }
 
-    protected function getCurrentBinding(string $type, $bindingFallback = null) : mixed
+    protected function getCurrentBinding(string $type, $bindingFallback = null): mixed
     {
         return data_get($this->query->bindings, "{$type}.{$this->currentBinding}", $bindingFallback);
     }
 
-    protected function getHavingClauses() : string
+    protected function getHavingClauses(): string
     {
         $clauses = Collection::make($this->query->havings)->reduce(function ($carry, $having) {
             $value = $carry;
@@ -286,7 +285,7 @@ class CacheKey
             );
     }
 
-    private function stringifyHavingValue(mixed $value) : string
+    private function stringifyHavingValue(mixed $value): string
     {
         if (is_array($value)) {
             return collect($value)
@@ -310,7 +309,7 @@ class CacheKey
         return str_replace(" ", "_", $this->processEnum($value));
     }
 
-    private function getChannelBindingsSlug(string $channel) : string
+    private function getChannelBindingsSlug(string $channel): string
     {
         $bindings = data_get($this->query->bindings, $channel, []);
 
@@ -323,12 +322,12 @@ class CacheKey
             ->implode("_");
     }
 
-    protected function getIdColumn(string $idColumn) : string
+    protected function getIdColumn(string $idColumn): string
     {
         return $idColumn ? "_{$idColumn}" : "";
     }
 
-    protected function getInAndNotInClauses(array $where) : string
+    protected function getInAndNotInClauses(array $where): string
     {
         if (! in_array($where["type"], ["In", "NotIn", "InRaw", "NotInRaw"])) {
             return "";
@@ -381,7 +380,7 @@ class CacheKey
         return "{$booleanSlug}-{$where["column"]}_{$type}{$values}";
     }
 
-    protected function getDistinctClause() : string
+    protected function getDistinctClause(): string
     {
         if (! property_exists($this->query, "distinct")
             || ! $this->query->distinct
@@ -398,7 +397,7 @@ class CacheKey
             ->implode("_");
     }
 
-    protected function getGroupByClauses() : string
+    protected function getGroupByClauses(): string
     {
         if (! property_exists($this->query, "groups")
             || ! $this->query->groups
@@ -414,7 +413,7 @@ class CacheKey
             . $this->getChannelBindingsSlug("groupBy");
     }
 
-    protected function getJoinClauses() : string
+    protected function getJoinClauses(): string
     {
         if (! property_exists($this->query, "joins")
             || ! $this->query->joins
@@ -436,7 +435,7 @@ class CacheKey
             . $this->getChannelBindingsSlug("join");
     }
 
-    protected function getUnionClauses() : string
+    protected function getUnionClauses(): string
     {
         if (! property_exists($this->query, "unions")
             || ! $this->query->unions
@@ -448,14 +447,14 @@ class CacheKey
             ->map(fn ($union) => (data_get($union, "all") ? "all_" : "")
                 . sha1(
                     $union["query"]->toSql()
-                    . $this->encodeBindingsForKeyHash($union["query"]->getBindings())
+                    . $this->encodeBindingsForKeyHash($union["query"]->getBindings()),
                 ))
             ->implode("_");
 
         return "-union_" . $unions;
     }
 
-    private function getInClauseBindingCount(array $where) : int
+    private function getInClauseBindingCount(array $where): int
     {
         if (in_array($where["type"], ["InRaw", "NotInRaw"], true)) {
             return 0;
@@ -464,7 +463,7 @@ class CacheKey
         return count($this->query->cleanBindings(data_get($where, "values", [])));
     }
 
-    protected function getLimitClause() : string
+    protected function getLimitClause(): string
     {
         if (! property_exists($this->query, "limit")
             || ! $this->query->limit
@@ -475,12 +474,12 @@ class CacheKey
         return "-limit_{$this->query->limit}";
     }
 
-    protected function getModelSlug() : string
+    protected function getModelSlug(): string
     {
         return (new Str)->slug(get_class($this->model));
     }
 
-    protected function getNestedClauses(array $where) : string
+    protected function getNestedClauses(array $where): string
     {
         if (! in_array($where["type"], ["Exists", "Nested", "NotExists"])) {
             return "";
@@ -492,7 +491,7 @@ class CacheKey
             . $this->getWhereClauses($where["query"]->wheres);
     }
 
-    protected function getOffsetClause() : string
+    protected function getOffsetClause(): string
     {
         if (! property_exists($this->query, "offset")
             || ! $this->query->offset
@@ -503,7 +502,7 @@ class CacheKey
         return "-offset_{$this->query->offset}";
     }
 
-    protected function getOrderByClauses() : string
+    protected function getOrderByClauses(): string
     {
         if (! property_exists($this->query, "orders")
             || ! $this->query->orders
@@ -523,13 +522,13 @@ class CacheKey
                     '%s_orderBy_%s_%s',
                     $carry,
                     $this->expressionToString($order["column"]),
-                    $order["direction"]
+                    $order["direction"],
                 );
             })
             ?: "";
     }
 
-    protected function getRowValuesClauses(array $where) : string
+    protected function getRowValuesClauses(array $where): string
     {
         if ($where["type"] !== "RowValues") {
             return "";
@@ -549,7 +548,7 @@ class CacheKey
             . "-{$columns}_{$operator}_{$values}";
     }
 
-    protected function getOtherClauses(array $where) : string
+    protected function getOtherClauses(array $where): string
     {
         if (in_array($where["type"], ["Exists", "Nested", "NotExists", "Column", "raw", "In", "NotIn", "InRaw", "NotInRaw", "RowValues"])) {
             return "";
@@ -570,7 +569,7 @@ class CacheKey
         return $this->getBooleanSlug($where) . "-{$column}_{$value}";
     }
 
-    protected function getQueryColumns(array $columns) : string
+    protected function getQueryColumns(array $columns): string
     {
         if (($columns === ["*"]
                 || $columns === [])
@@ -597,7 +596,7 @@ class CacheKey
             ->implode("_");
     }
 
-    protected function getRawClauses(array $where) : string
+    protected function getRawClauses(array $where): string
     {
         if (! in_array($where["type"], ["raw"])) {
             return "";
@@ -629,7 +628,7 @@ class CacheKey
     // byte-identical SQL and differ only there — hashing the statement alone
     // would give two different queries one key, and serve one of them the
     // other's rows.
-    protected function getTableSlug() : string
+    protected function getTableSlug(): string
     {
         $from = $this->query->from;
 
@@ -644,7 +643,7 @@ class CacheKey
             . ":";
     }
 
-    protected function getTypeClause($where) : string
+    protected function getTypeClause($where): string
     {
         $segments = $where["type"] === "Basic"
             ? []
@@ -665,7 +664,7 @@ class CacheKey
         return str_replace(" ", "_", implode("_", $segments));
     }
 
-    protected function getValuesClause(array $where = []) : string
+    protected function getValuesClause(array $where = []): string
     {
         if (! $where
             || in_array($where["type"], ["NotNull", "Null"])
@@ -679,15 +678,17 @@ class CacheKey
         return "_" . $values;
     }
 
-    protected function getValuesFromWhere(array $where, bool $escape = false) : string
+    protected function getValuesFromWhere(array $where, bool $escape = false): string
     {
         if (is_array((new Arr)->get($where, "values"))) {
             $values = collect($where["values"])->flatten()->toArray();
+
             return implode("_", $this->processEnums($values, $escape));
         }
 
         if (is_array((new Arr)->get($where, "value"))) {
             $values = collect($where["value"])->flatten()->toArray();
+
             return implode("_", $this->processEnums($values, $escape));
         }
 
@@ -696,7 +697,7 @@ class CacheKey
         return implode("_", $this->processEnums([$value], $escape));
     }
 
-    protected function getValuesFromBindings(array $where, string $values) : string
+    protected function getValuesFromBindings(array $where, string $values): string
     {
         $bindingFallback = __CLASS__ . ':UNKNOWN_BINDING';
         $currentBinding = $this->getCurrentBinding("where", $bindingFallback);
@@ -722,7 +723,7 @@ class CacheKey
         return $values;
     }
 
-    protected function getWhereClauses(?array $wheres = null) : string
+    protected function getWhereClauses(?array $wheres = null): string
     {
         return "" . $this->getWheres($wheres)
             ->reduce(function ($carry, $where) {
@@ -738,7 +739,7 @@ class CacheKey
             });
     }
 
-    protected function getWheres(?array $wheres) : Collection
+    protected function getWheres(?array $wheres): Collection
     {
         if ($wheres !== null) {
             return collect($wheres);
@@ -749,7 +750,7 @@ class CacheKey
             : []);
     }
 
-    protected function getWithModels() : string
+    protected function getWithModels(): string
     {
         $eagerLoads = collect($this->eagerLoad);
 
@@ -788,7 +789,7 @@ class CacheKey
             : $this->eagerLoadRelationResolver()->resolve($this->model, $related)->getRelated();
     }
 
-    protected function getEagerLoadConstraintKey(string $related, $constraint) : string
+    protected function getEagerLoadConstraintKey(string $related, $constraint): string
     {
         if (! ($constraint instanceof Closure)) {
             return "";
@@ -822,13 +823,13 @@ class CacheKey
             }
 
             $relation = $owner->$name();
-            $baseWheres   = $relation->getQuery()->getQuery()->wheres ?? [];
+            $baseWheres = $relation->getQuery()->getQuery()->wheres ?? [];
             $baseBindings = $relation->getQuery()->getQuery()->bindings['where'] ?? [];
             $baseState = $this->getEagerLoadState($relation);
             $constraint($relation);
-            $afterWheres   = $relation->getQuery()->getQuery()->wheres ?? [];
+            $afterWheres = $relation->getQuery()->getQuery()->wheres ?? [];
             $afterBindings = $relation->getQuery()->getQuery()->bindings['where'] ?? [];
-            $addedWheres   = array_slice($afterWheres,   count($baseWheres));
+            $addedWheres = array_slice($afterWheres, count($baseWheres));
             $addedBindings = array_slice($afterBindings, count($baseBindings));
             $changedStateKey = $this->getChangedStateKey($relation, $baseState);
 
@@ -900,7 +901,7 @@ class CacheKey
                 && collect($combined)->every($this->isNoOpConstraint(...)));
     }
 
-    protected function getEagerLoadState(Relation $relation) : array
+    protected function getEagerLoadState(Relation $relation): array
     {
         $query = $relation->getBaseQuery();
 
@@ -914,14 +915,14 @@ class CacheKey
         ];
     }
 
-    protected function getKeyedState(object $value) : array
+    protected function getKeyedState(object $value): array
     {
         return Collection::make(get_mangled_object_vars($value))
             ->except($this->unkeyedEagerState)
             ->all();
     }
 
-    protected function getSqlWithoutWheres(QueryBuilder $query) : ?string
+    protected function getSqlWithoutWheres(QueryBuilder $query): ?string
     {
         try {
             $query = clone $query;
@@ -934,7 +935,7 @@ class CacheKey
         }
     }
 
-    protected function getChangedStateKey(Relation $relation, array $baseState) : string
+    protected function getChangedStateKey(Relation $relation, array $baseState): string
     {
         $state = $this->getEagerLoadState($relation);
 
@@ -965,7 +966,7 @@ class CacheKey
             . $nestedEagerLoads);
     }
 
-    protected function changesAfterQueryCallbacks(array $state, array $baseState) : bool
+    protected function changesAfterQueryCallbacks(array $state, array $baseState): bool
     {
         return Collection::make(["builder", "query"])
             ->contains(function (string $part) use ($state, $baseState) {
@@ -976,7 +977,7 @@ class CacheKey
             });
     }
 
-    protected function getNestedEagerLoadsSlug(EloquentBuilder $builder) : ?string
+    protected function getNestedEagerLoadsSlug(EloquentBuilder $builder): ?string
     {
         $nested = new self(
             $builder->getEagerLoads(),
@@ -991,7 +992,7 @@ class CacheKey
         return $nested->hasUnkeyableSegment($slug) ? null : $slug;
     }
 
-    protected function recursiveImplode(array $items, string $glue = ",") : string
+    protected function recursiveImplode(array $items, string $glue = ","): string
     {
         return collect($items)
             ->reduce(function (string $result, $value) use ($glue) {
@@ -1012,7 +1013,7 @@ class CacheKey
             }, "");
     }
 
-    private function stringifyBinding(mixed $binding) : string
+    private function stringifyBinding(mixed $binding): string
     {
         if ($this->isResource($binding)) {
             return $this->unkeyableMarker();
@@ -1025,12 +1026,12 @@ class CacheKey
         return $this->escapeKeySegment((string) $binding);
     }
 
-    private function escapeKeySegment(string $segment) : string
+    private function escapeKeySegment(string $segment): string
     {
         return strtr($segment, self::KEY_SEPARATOR_ESCAPES);
     }
 
-    private function getUnkeyedQueryPropertiesSlug() : string
+    private function getUnkeyedQueryPropertiesSlug(): string
     {
         $unkeyed = Collection::make(get_object_vars($this->query))
             ->except(collect(self::KEYED_QUERY_PROPERTIES)
@@ -1047,7 +1048,7 @@ class CacheKey
         return "-q" . substr(sha1($this->encodeForKeyHash($unkeyed)), 0, 12);
     }
 
-    private function normalizeForHash(mixed $value) : mixed
+    private function normalizeForHash(mixed $value): mixed
     {
         if (is_array($value)) {
             return collect($value)

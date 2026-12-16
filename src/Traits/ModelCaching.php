@@ -115,6 +115,10 @@ trait ModelCaching
         });
 
         static::saved(function ($instance) {
+            if ($instance->shouldSkipFlushForIgnoredColumns($instance)) {
+                return;
+            }
+
             $instance->checkCooldownAndFlushAfterPersisting($instance);
         });
 

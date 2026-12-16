@@ -234,7 +234,11 @@ trait Buildable
 
     public function update(array $values): int
     {
-        $this->flushCacheAfterBuilderWrite('update');
+        $model = $this->cacheModel();
+
+        if (! $model || ! $this->shouldSkipFlushForIgnoredColumns($model, array_keys($values))) {
+            $this->flushCacheAfterBuilderWrite('update');
+        }
 
         return $this->executeOnInnerOrParent('update', [$values]);
     }

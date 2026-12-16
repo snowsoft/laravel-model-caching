@@ -13,6 +13,9 @@ use Illuminate\Cache\Repository;
 use Illuminate\Cache\TaggableStore;
 use Illuminate\Cache\TaggedCache;
 use Illuminate\Container\Container;
+use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\LockTimeoutException;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 use Predis\ClientInterface;
 use Predis\Command\Processor\KeyPrefixProcessor;
@@ -24,11 +27,50 @@ class ModelCacheRepository
     protected const DYNAMODB_NAMESPACE_PREFIX = 'genealabs:laravel-model-caching:dynamodb:v1:';
     protected const KEY_PREFIX = 'genealabs:laravel-model-caching:';
     public const SERIALIZED_VALUE_PREFIX = 'genealabs:lmc:v1:serialized:';
+    public const COMPRESSED_VALUE_PREFIX = 'genealabs:lmc:v1:gz:';
+
+    /** @var array<int, array<string, array{raw: string, expires_at: ?int, tags: array<int, string>}>> */
+    protected static array $l1Cache = [];
+
+    /** @var array<string, int> */
+    protected static array $stats = [
+        'hits' => 0,
+        'l1_hits' => 0,
+        'misses' => 0,
+        'writes' => 0,
+        'invalidations' => 0,
+        'compressed_writes' => 0,
+        'bytes_saved' => 0,
+    ];
 
     public function __construct(
         protected Repository $repository,
         protected bool $usesDynamoDb = false,
     ) {}
+
+    /** @return array<string, int> */
+    public static function stats(): array
+    {
+        return static::$stats;
+    }
+
+    public static function resetStats(): void
+    {
+        static::$stats = [
+            'hits' => 0,
+            'l1_hits' => 0,
+            'misses' => 0,
+            'writes' => 0,
+            'invalidations' => 0,
+            'compressed_writes' => 0,
+            'bytes_saved' => 0,
+        ];
+    }
+
+    public static function flushL1(): void
+    {
+        static::$l1Cache = [];
+    }
 
     public static function make(): static
     {
@@ -62,8 +104,30 @@ class ModelCacheRepository
     public function get(string $key, array $tags = [], bool $hash = false): mixed
     {
         $itemKey = $this->itemKey(key: $key, tags: $tags, hash: $hash);
+        $l1Hit = $this->getFromL1($itemKey, $tags);
 
-        return $this->unwrap(cached: $this->repositoryFor(tags: $tags)->get(key: $itemKey));
+        if ($l1Hit !== null) {
+            static::$stats['hits']++;
+            static::$stats['l1_hits']++;
+
+            return $this->unwrap(cached: $l1Hit);
+        }
+
+        $cached = $this->repositoryFor(tags: $tags)->get(key: $itemKey);
+
+        if ($cached === null) {
+            static::$stats['misses']++;
+
+            return null;
+        }
+
+        static::$stats['hits']++;
+
+        if (is_string($cached)) {
+            $this->putInL1($itemKey, $tags, $cached, null);
+        }
+
+        return $this->unwrap(cached: $cached);
     }
 
     public function remember(
@@ -73,15 +137,77 @@ class ModelCacheRepository
         callable $callback,
         bool $hash = false,
     ): mixed {
-        $prefix = static::SERIALIZED_VALUE_PREFIX;
+        $itemKey = $this->itemKey(key: $key, tags: $tags, hash: $hash);
+        $l1Hit = $this->getFromL1($itemKey, $tags);
 
-        return $this->unwrap(cached: $this->repositoryFor(tags: $tags)->remember(
-            key: $this->itemKey(key: $key, tags: $tags, hash: $hash),
-            ttl: $ttl,
-            callback: static function () use ($callback, $prefix): string {
-                return $prefix . serialize(value: $callback());
-            },
-        ));
+        if ($l1Hit !== null) {
+            static::$stats['hits']++;
+            static::$stats['l1_hits']++;
+
+            return $this->unwrap(cached: $l1Hit);
+        }
+
+        $repo = $this->repositoryFor(tags: $tags);
+        $expiresAt = $this->ttlToTimestamp($ttl);
+        $existing = $repo->get(key: $itemKey);
+
+        if ($existing !== null) {
+            static::$stats['hits']++;
+
+            if (is_string($existing)) {
+                $this->putInL1($itemKey, $tags, $existing, $expiresAt);
+            }
+
+            return $this->unwrap(cached: $existing);
+        }
+
+        $computed = false;
+        $computedValue = null;
+
+        $encode = function () use ($callback, $itemKey, $tags, $expiresAt, &$computed, &$computedValue): string {
+            $computed = true;
+            $computedValue = $callback();
+            $encoded = $this->encodePayload($computedValue);
+            static::$stats['misses']++;
+            static::$stats['writes']++;
+            $this->putInL1($itemKey, $tags, $encoded, $expiresAt);
+
+            return $encoded;
+        };
+
+        $cached = $this->withStampedeLock($itemKey, function () use ($repo, $itemKey, $ttl, $tags, $expiresAt, $encode): mixed {
+            $rechecked = $repo->get(key: $itemKey);
+
+            if ($rechecked !== null) {
+                static::$stats['hits']++;
+
+                if (is_string($rechecked)) {
+                    $this->putInL1($itemKey, $tags, $rechecked, $expiresAt);
+                }
+
+                return $rechecked;
+            }
+
+            return $repo->remember(
+                key: $itemKey,
+                ttl: $ttl,
+                callback: $encode,
+            );
+        });
+
+        if ($computed) {
+            return $computedValue;
+        }
+
+        if (! $this->stampedeLockSeconds()) {
+            static::$stats['hits']++;
+        }
+
+        if (is_string($cached)) {
+            $this->putInL1($itemKey, $tags, $cached, $expiresAt);
+        }
+
+        return $this->unwrap(cached: $cached);
     }
 
     public function rememberForever(
@@ -90,20 +216,121 @@ class ModelCacheRepository
         callable $callback,
         bool $hash = false,
     ): mixed {
-        $prefix = static::SERIALIZED_VALUE_PREFIX;
+        $itemKey = $this->itemKey(key: $key, tags: $tags, hash: $hash);
+        $l1Hit = $this->getFromL1($itemKey, $tags);
 
-        return $this->unwrap(cached: $this->repositoryFor(tags: $tags)->rememberForever(
-            key: $this->itemKey(key: $key, tags: $tags, hash: $hash),
-            callback: static function () use ($callback, $prefix): string {
-                return $prefix . serialize(value: $callback());
-            },
-        ));
+        if ($l1Hit !== null) {
+            static::$stats['hits']++;
+            static::$stats['l1_hits']++;
+
+            return $this->unwrap(cached: $l1Hit);
+        }
+
+        $repo = $this->repositoryFor(tags: $tags);
+        $existing = $repo->get(key: $itemKey);
+
+        if ($existing !== null) {
+            static::$stats['hits']++;
+
+            if (is_string($existing)) {
+                $this->putInL1($itemKey, $tags, $existing, null);
+            }
+
+            return $this->unwrap(cached: $existing);
+        }
+
+        $computed = false;
+        $computedValue = null;
+
+        $encode = function () use ($callback, $itemKey, $tags, &$computed, &$computedValue): string {
+            $computed = true;
+            $computedValue = $callback();
+            $encoded = $this->encodePayload($computedValue);
+            static::$stats['misses']++;
+            static::$stats['writes']++;
+            $this->putInL1($itemKey, $tags, $encoded, null);
+
+            return $encoded;
+        };
+
+        $cached = $this->withStampedeLock($itemKey, function () use ($repo, $itemKey, $tags, $encode): mixed {
+            $rechecked = $repo->get(key: $itemKey);
+
+            if ($rechecked !== null) {
+                static::$stats['hits']++;
+
+                if (is_string($rechecked)) {
+                    $this->putInL1($itemKey, $tags, $rechecked, null);
+                }
+
+                return $rechecked;
+            }
+
+            return $repo->rememberForever(
+                key: $itemKey,
+                callback: $encode,
+            );
+        });
+
+        if ($computed) {
+            return $computedValue;
+        }
+
+        if (! $this->stampedeLockSeconds()) {
+            static::$stats['hits']++;
+        }
+
+        if (is_string($cached)) {
+            $this->putInL1($itemKey, $tags, $cached, null);
+        }
+
+        return $this->unwrap(cached: $cached);
+    }
+
+    protected function encodePayload(mixed $value): string
+    {
+        $serialized = serialize(value: $value);
+        $threshold = $this->compressionThreshold();
+
+        if (
+            $threshold > 0
+            && strlen($serialized) >= $threshold
+            && function_exists('gzencode')
+        ) {
+            $compressed = gzencode($serialized, 3);
+
+            if (is_string($compressed) && strlen($compressed) < strlen($serialized)) {
+                static::$stats['compressed_writes']++;
+                static::$stats['bytes_saved'] += strlen($serialized) - strlen($compressed);
+
+                return static::COMPRESSED_VALUE_PREFIX . $compressed;
+            }
+        }
+
+        return static::SERIALIZED_VALUE_PREFIX . $serialized;
     }
 
     protected function unwrap(mixed $cached): mixed
     {
         if (! is_string(value: $cached)) {
             return $cached;
+        }
+
+        if (str_starts_with(haystack: $cached, needle: static::COMPRESSED_VALUE_PREFIX)) {
+            if (! function_exists('gzdecode')) {
+                throw new RuntimeException('Cannot decode compressed model cache entry without ext-zlib.');
+            }
+
+            $decoded = gzdecode(substr(string: $cached, offset: strlen(string: static::COMPRESSED_VALUE_PREFIX)));
+
+            if ($decoded === false) {
+                return null;
+            }
+
+            return unserialize(
+                data: $decoded,
+                options: ["allowed_classes" => true],
+            );
         }
 
         if (! str_starts_with(haystack: $cached, needle: static::SERIALIZED_VALUE_PREFIX)) {
@@ -118,19 +345,30 @@ class ModelCacheRepository
 
     public function forever(string $key, mixed $value, array $tags = [], bool $hash = false): bool
     {
+        $itemKey = $this->itemKey(key: $key, tags: $tags, hash: $hash);
+        $encoded = $this->encodePayload($value);
+        static::$stats['writes']++;
+        $this->putInL1($itemKey, $tags, $encoded, null);
+
         return $this->repositoryFor(tags: $tags)->forever(
-            key: $this->itemKey(key: $key, tags: $tags, hash: $hash),
-            value: static::SERIALIZED_VALUE_PREFIX . serialize(value: $value),
+            key: $itemKey,
+            value: $encoded,
         );
     }
 
     public function forget(string $key, array $tags = [], bool $hash = false): bool
     {
-        return $this->repositoryFor($tags)->forget($this->itemKey($key, $tags, $hash));
+        $itemKey = $this->itemKey($key, $tags, $hash);
+        $this->forgetFromL1($itemKey, $tags);
+
+        return $this->repositoryFor($tags)->forget($itemKey);
     }
 
     public function invalidateTags(array $tags): void
     {
+        static::$stats['invalidations']++;
+        $this->evictL1ByTags($tags);
+
         if (! $this->usesDynamoDb) {
             $this->flushTaggedCache($this->repositoryFor($tags));
 
@@ -159,7 +397,7 @@ class ModelCacheRepository
         }
     }
 
-    protected function isCrossSlotException(\Throwable $exception): bool
+    protected function isCrossSlotException(Throwable $exception): bool
     {
         return stripos($exception->getMessage(), 'CROSSSLOT') !== false;
     }
@@ -191,6 +429,9 @@ class ModelCacheRepository
 
     public function invalidateAll(): void
     {
+        static::$stats['invalidations']++;
+        unset(static::$l1Cache[$this->storeObjectId()]);
+
         if ($this->usesDynamoDb) {
             $this->repository->forever($this->globalVersionKey(), $this->freshVersion());
 
@@ -242,7 +483,7 @@ class ModelCacheRepository
         $cursor = $client instanceof ClientInterface ? 0 : null;
 
         do {
-            $result = $connection->scan($cursor, ['match' => $pattern, 'count' => 1000]);
+            $result = $connection->scan($cursor, ['match' => $pattern, 'count' => 1_000]);
 
             if ($result === false) {
                 break;
@@ -273,8 +514,8 @@ class ModelCacheRepository
                 );
             }
 
-            $start += 1000;
-        } while (count($members) === 1000);
+            $start += 1_000;
+        } while (count($members) === 1_000);
     }
 
     protected function neutralizeClientPrefix(object $client): array
@@ -390,5 +631,174 @@ class ModelCacheRepository
             ->sort()
             ->values()
             ->all();
+    }
+
+    protected function storeObjectId(): int
+    {
+        return spl_object_id($this->repository->getStore());
+    }
+
+    protected function l1CacheKey(string $itemKey, array $tags): string
+    {
+        return $itemKey . '|' . implode(',', $this->normalizeTags($tags));
+    }
+
+    protected function l1Enabled(): bool
+    {
+        try {
+            return (bool) Container::getInstance()
+                ->make('config')
+                ->get('laravel-model-caching.l1-memory', true);
+        } catch (Throwable) {
+            return true;
+        }
+    }
+
+    protected function l1MaxEntries(): int
+    {
+        try {
+            return max(0, (int) Container::getInstance()
+                ->make('config')
+                ->get('laravel-model-caching.l1-max-entries', 500));
+        } catch (Throwable) {
+            return 500;
+        }
+    }
+
+    protected function compressionThreshold(): int
+    {
+        try {
+            return max(0, (int) Container::getInstance()
+                ->make('config')
+                ->get('laravel-model-caching.compression-threshold', 4_096));
+        } catch (Throwable) {
+            return 4_096;
+        }
+    }
+
+    protected function stampedeLockSeconds(): int
+    {
+        try {
+            return max(0, (int) Container::getInstance()
+                ->make('config')
+                ->get('laravel-model-caching.stampede-lock-seconds', 0));
+        } catch (Throwable) {
+            return 0;
+        }
+    }
+
+    protected function withStampedeLock(string $itemKey, callable $callback): mixed
+    {
+        $lockSeconds = $this->stampedeLockSeconds();
+        $store = $this->repository->getStore();
+
+        if ($lockSeconds <= 0 || ! $store instanceof LockProvider) {
+            return $callback();
+        }
+
+        $lock = $store->lock('genealabs:lmc:lock:' . sha1($itemKey), $lockSeconds);
+
+        try {
+            return $lock->block(min(5, $lockSeconds), $callback);
+        } catch (LockTimeoutException) {
+            return $callback();
+        }
+    }
+
+    protected function getFromL1(string $itemKey, array $tags): ?string
+    {
+        if (! $this->l1Enabled()) {
+            return null;
+        }
+
+        $storeId = $this->storeObjectId();
+        $l1Key = $this->l1CacheKey($itemKey, $tags);
+        $entry = static::$l1Cache[$storeId][$l1Key] ?? null;
+
+        if (! is_array($entry)) {
+            return null;
+        }
+
+        $expiresAt = $entry['expires_at'] ?? null;
+
+        if ($expiresAt !== null && Carbon::now()->getTimestamp() >= $expiresAt) {
+            unset(static::$l1Cache[$storeId][$l1Key]);
+
+            return null;
+        }
+
+        return $entry['raw'];
+    }
+
+    protected function putInL1(string $itemKey, array $tags, string $raw, ?int $expiresAt): void
+    {
+        if (! $this->l1Enabled()) {
+            return;
+        }
+
+        $maxEntries = $this->l1MaxEntries();
+
+        if ($maxEntries <= 0) {
+            return;
+        }
+
+        $storeId = $this->storeObjectId();
+        $l1Key = $this->l1CacheKey($itemKey, $tags);
+        static::$l1Cache[$storeId] ??= [];
+
+        if (! isset(static::$l1Cache[$storeId][$l1Key]) && count(static::$l1Cache[$storeId]) >= $maxEntries) {
+            array_shift(static::$l1Cache[$storeId]);
+        }
+
+        static::$l1Cache[$storeId][$l1Key] = [
+            'raw' => $raw,
+            'expires_at' => $expiresAt,
+            'tags' => $this->normalizeTags($tags),
+        ];
+    }
+
+    protected function forgetFromL1(string $itemKey, array $tags): void
+    {
+        $storeId = $this->storeObjectId();
+        $l1Key = $this->l1CacheKey($itemKey, $tags);
+        unset(static::$l1Cache[$storeId][$l1Key]);
+    }
+
+    protected function evictL1ByTags(array $tags): void
+    {
+        $storeId = $this->storeObjectId();
+
+        if (empty(static::$l1Cache[$storeId])) {
+            return;
+        }
+
+        $normalized = $this->normalizeTags($tags);
+
+        if ($normalized === []) {
+            return;
+        }
+
+        foreach (static::$l1Cache[$storeId] as $l1Key => $entry) {
+            if (array_intersect($entry['tags'], $normalized) !== []) {
+                unset(static::$l1Cache[$storeId][$l1Key]);
+            }
+        }
+    }
+
+    protected function ttlToTimestamp(DateTimeInterface|DateInterval|int $ttl): ?int
+    {
+        if ($ttl instanceof DateTimeInterface) {
+            return $ttl->getTimestamp();
+        }
+
+        if ($ttl instanceof DateInterval) {
+            return Carbon::now()->add($ttl)->getTimestamp();
+        }
+
+        if ($ttl <= 0) {
+            return Carbon::now()->getTimestamp();
+        }
+
+        return Carbon::now()->addSeconds($ttl)->getTimestamp();
     }
 }

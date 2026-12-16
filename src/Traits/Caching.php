@@ -13,11 +13,12 @@ use GeneaLabs\LaravelModelCaching\CachedQueryBuilder;
 use GeneaLabs\LaravelModelCaching\CacheKey;
 use GeneaLabs\LaravelModelCaching\CacheTags;
 use GeneaLabs\LaravelModelCaching\Exceptions\UnkeyableValueException;
+use GeneaLabs\LaravelModelCaching\Helper;
 use GeneaLabs\LaravelModelCaching\RelationResolver;
 use Illuminate\Cache\TaggableStore;
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
-use Illuminate\Container\Container;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
@@ -117,7 +118,7 @@ trait Caching
 
         try {
             $this->macroKey .= $this->macroKeyArguments($parameters);
-        } catch (UnkeyableValueException | JsonException) {
+        } catch (UnkeyableValueException|JsonException) {
             $this->hasUnkeyableMacroArgument = true;
         }
     }
@@ -159,7 +160,7 @@ trait Caching
             })
             ->all();
 
-        return json_encode($arguments, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION, 1024);
+        return json_encode($arguments, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION, 1_024);
     }
 
     protected function macroBuilderArgumentKey(QueryBuilder|Builder|Relation $builder): string
@@ -732,11 +733,14 @@ trait Caching
 
     public function isCachable(): bool
     {
-        $isCacheDisabled = ! Container::getInstance()
-            ->make("config")
-            ->get("laravel-model-caching.enabled");
+        if (Helper::isRuntimeDisabled()) {
+            return false;
+        }
 
-        if ($isCacheDisabled) {
+        $config = Container::getInstance()->make("config");
+        $isCacheDisabled = ! $config->get("laravel-model-caching.enabled");
+
+        if ($isCacheDisabled || $this->isExcludedRequestPath($config->get("laravel-model-caching.excluded-paths", []))) {
             return false;
         }
 
@@ -785,6 +789,70 @@ trait Caching
             && $allRelationshipsAreCachable
             && ! $hasLock
             && ! $this->hasUncachableAfterQueryCallbacks();
+    }
+
+    protected function isExcludedRequestPath(mixed $excludedPaths): bool
+    {
+        if (! is_array($excludedPaths) || $excludedPaths === []) {
+            return false;
+        }
+
+        $container = Container::getInstance();
+
+        if (! $container->bound('request')) {
+            return false;
+        }
+
+        $request = $container->make('request');
+
+        foreach ($excludedPaths as $pattern) {
+            if (is_string($pattern) && $pattern !== '' && $request->is($pattern)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** @return array<int, string> */
+    protected function modelIgnoredFlushColumns(Model $instance): array
+    {
+        if (method_exists($instance, 'getCacheFlushIgnoreColumns')) {
+            $ignored = $instance->getCacheFlushIgnoreColumns();
+
+            return is_array($ignored) ? $ignored : [];
+        }
+
+        if (! property_exists($instance, 'cacheFlushIgnoreColumns')) {
+            return [];
+        }
+
+        $ignored = (new ReflectionProperty($instance, 'cacheFlushIgnoreColumns'))
+            ->getValue($instance);
+
+        return is_array($ignored) ? $ignored : [];
+    }
+
+    /** @param array<int, string>|null $columns */
+    public function shouldSkipFlushForIgnoredColumns(Model $instance, ?array $columns = null): bool
+    {
+        if ($columns === null && $instance->wasRecentlyCreated) {
+            return false;
+        }
+
+        $ignored = $this->modelIgnoredFlushColumns($instance);
+
+        if ($ignored === []) {
+            return false;
+        }
+
+        $changed = $columns ?? array_keys($instance->getChanges());
+
+        if ($changed === []) {
+            return false;
+        }
+
+        return array_diff($changed, $ignored) === [];
     }
 
     protected function modelHasRelation(Model $model, string $relation): bool
